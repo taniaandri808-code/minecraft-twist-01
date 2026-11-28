@@ -1,0 +1,14 @@
+{
+  "name": "aether",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AETHER - a gravity-bending voxel sandbox built with a custom canvas 2D low-poly renderer. Runs fully offline.",
+  "type": "module",
+  "scripts": {
+    "start": "node scripts/serve.mjs",
+    "screenshot": "node scripts/screenshot.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

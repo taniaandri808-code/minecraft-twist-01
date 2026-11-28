@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+<title>AETHER — a gravity-bending voxel world</title>
+<link rel="icon" href="data:," />
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: #06090f;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #eaf2ff;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #game {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    cursor: crosshair;
+  }
+  #title {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    background:
+      radial-gradient(120% 80% at 50% 30%, rgba(6, 12, 22, 0.05) 0%, rgba(5, 9, 17, 0.62) 58%, rgba(3, 5, 10, 0.95) 100%);
+    backdrop-filter: blur(1.6px) saturate(1.05);
+    -webkit-backdrop-filter: blur(1.6px) saturate(1.05);
+    transition: opacity .65s ease, transform .8s cubic-bezier(.2,.7,.2,1), filter .65s ease;
+  }
+  #title.hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(1.06);
+    filter: blur(6px);
+  }
+  .title-inner {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0;
+    padding: 0 24px;
+    animation: rise 1.1s cubic-bezier(.16,.8,.24,1) both;
+  }
+  @keyframes rise {
+    from { opacity: 0; transform: translateY(16px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  .kicker {
+    font-size: 11px;
+    letter-spacing: .52em;
+    text-transform: uppercase;
+    color: #83b8d8;
+    opacity: .9;
+    margin-bottom: 18px;
+    text-shadow: 0 0 18px rgba(110, 220, 255, .5);
+  }
+  h1 {
+    font-size: clamp(64px, 12.5vw, 172px);
+    font-weight: 800;
+    line-height: .88;
+    letter-spacing: .16em;
+    margin-left: .16em;
+    background: linear-gradient(180deg, #ffffff 0%, #c9ecff 42%, #6db9ea 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    filter: drop-shadow(0 0 26px rgba(90, 190, 255, .38)) drop-shadow(0 10px 34px rgba(0, 0, 0, .65));
+  }
+  .tagline {
+    margin-top: 10px;
+    font-size: clamp(13px, 1.5vw, 18px);
+    letter-spacing: .34em;
+    text-transform: uppercase;
+    color: #9fb9cf;
+    font-weight: 500;
+  }
+  .rule {
+    width: min(560px, 74vw);
+    height: 1px;
+    margin: 30px 0 28px;
+    background: linear-gradient(90deg, transparent, rgba(150, 205, 240, .35), transparent);
+  }
+  .buttons {
+    display: flex;
+    gap: 14px;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  button {
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: .22em;
+    text-transform: uppercase;
+    padding: 17px 42px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, .16);
+    background: rgba(255, 255, 255, .06);
+    color: #eaf4ff;
+    cursor: pointer;
+    transition: transform .18s ease, background .18s ease, box-shadow .18s ease, border-color .18s ease;
+  }
+  button:hover { transform: translateY(-2px); background: rgba(255, 255, 255, .13); border-color: rgba(255, 255, 255, .34); }
+  button:active { transform: translateY(0) scale(.985); }
+  #playBtn {
+    background: linear-gradient(180deg, #f4fbff, #cfe6f7);
+    color: #0a1522;
+    border-color: transparent;
+    box-shadow: 0 10px 34px rgba(120, 200, 255, .28), inset 0 1px 0 #fff;
+  }
+  #playBtn:hover { background: #ffffff; box-shadow: 0 12px 40px rgba(130, 210, 255, .42), inset 0 1px 0 #fff; }
+  .controls {
+    margin-top: 34px;
+    display: grid;
+    grid-template-columns: repeat(3, auto);
+    gap: 10px 26px;
+    font-size: 11px;
+    letter-spacing: .12em;
+    color: #8fa7bd;
+    text-transform: uppercase;
+  }
+  .controls .row { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
+  kbd {
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    font-size: 10px;
+    letter-spacing: .06em;
+    padding: 4px 7px;
+    min-width: 22px;
+    text-align: center;
+    border-radius: 5px;
+    color: #d7e9fb;
+    background: rgba(255, 255, 255, .07);
+    border: 1px solid rgba(255, 255, 255, .13);
+    box-shadow: 0 1px 0 rgba(0, 0, 0, .45);
+  }
+  .footer {
+    position: absolute;
+    bottom: 26px;
+    left: 0;
+    right: 0;
+    font-size: 10px;
+    letter-spacing: .3em;
+    text-transform: uppercase;
+    color: #5b7288;
+  }
+  .footer b { color: #8fc4e6; font-weight: 600; }
+  #pause {
+    position: fixed;
+    inset: 0;
+    z-index: 9;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 10px;
+    background: rgba(4, 8, 14, .55);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    text-align: center;
+    cursor: pointer;
+  }
+  #pause.show { display: flex; }
+  #pause h2 { font-size: 26px; letter-spacing: .3em; font-weight: 700; }
+  #pause p { font-size: 12px; letter-spacing: .2em; color: #9db8cf; text-transform: uppercase; }
+  .badge {
+    position: absolute;
+    top: 26px;
+    left: 26px;
+    font-size: 10px;
+    letter-spacing: .34em;
+    color: #7d9ab3;
+    text-transform: uppercase;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="title">
+  <div class="badge">AETHER // voxel sandbox</div>
+  <div class="title-inner">
+    <div class="kicker">A world where up is negotiable</div>
+    <h1>AETHER</h1>
+    <p class="tagline">gravity is a suggestion</p>
+    <div class="rule"></div>
+    <div class="buttons">
+      <button id="playBtn">Play</button>
+      <button id="continueBtn" style="display:none">Continue</button>
+    </div>
+    <div class="controls">
+      <div class="row"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move</div>
+      <div class="row"><kbd>SPACE</kbd> jump</div>
+      <div class="row"><kbd>G</kbd> flip gravity</div>
+      <div class="row"><kbd>LMB</kbd> break</div>
+      <div class="row"><kbd>RMB</kbd> place</div>
+      <div class="row"><kbd>F</kbd> fly</div>
+      <div class="row"><kbd>1</kbd>–<kbd>9</kbd> hotbar</div>
+      <div class="row"><kbd>T</kbd> speed time</div>
+      <div class="row"><kbd>ESC</kbd> pause</div>
+    </div>
+  </div>
+  <div class="footer">built for <b>make.fun</b> · bounty make-minecraft-01 · runs fully offline</div>
+</div>
+
+<div id="pause">
+  <h2>PAUSED</h2>
+  <p>click anywhere to return to the world</p>
+</div>
+
+<script src="src/util.js"></script>
+<script src="src/world.js"></script>
+<script src="src/player.js"></script>
+<script src="src/renderer.js"></script>
+<script src="src/hud.js"></script>
+<script src="src/game.js"></script>
+</body>
+</html>

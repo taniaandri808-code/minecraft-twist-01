@@ -1,11 +1,18 @@
 {
   "name": "aether",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "AETHER - a gravity-bending voxel sandbox built with a custom canvas 2D low-poly renderer. Runs fully offline.",
+  "description": "AETHER - a gravity-bending voxel sandbox with a hand-written canvas software renderer. Static, offline, deterministic.",
   "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "start": "node scripts/serve.mjs",
+    "serve": "node scripts/serve.mjs",
+    "validate": "node main.ts",
+    "build": "node main.ts",
     "screenshot": "node scripts/screenshot.mjs"
   },
   "devDependencies": {

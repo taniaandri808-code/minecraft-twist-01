@@ -1,465 +1,507 @@
-/* AETHER — game loop, input, saves, and a small automation API. */
-(function () {
-  'use strict';
+/*
+ * AETHER — bootstrap, input, loop, persistence and the scripting surface.
+ *
+ * This is the only module index.html loads. It wires the world, the player, the
+ * renderer and the HUD together, keeps a save in localStorage, and exposes
+ * window.AETHER so tests and the screenshot harness can drive the game
+ * deterministically.
+ */
 
-  var SAVE_KEY = 'aether.save.v1';
-  var DAY = 300;           // seconds per full day/night cycle
-  var canvas = document.getElementById('game');
-  var ctx = canvas.getContext('2d', { alpha: false });
-  var titleEl = document.getElementById('title');
-  var pauseEl = document.getElementById('pause');
-  var playBtn = document.getElementById('playBtn');
-  var continueBtn = document.getElementById('continueBtn');
+import * as U from './util.js';
+import * as World from './world.js';
+import * as Player from './player.js';
+import * as Renderer from './renderer.js';
+import * as Hud from './hud.js';
 
-  var G = {
-    mode: 'title',
-    time: 0.33,
-    dayCount: 1,
-    clock: 0,
-    hotbar: [1, 3, 11, 6, 7, 4, 8, 10, 9],
-    sel: 0,
-    target: null,
-    particles: [],
-    msg: null,
-    hints: 0,
-    flash: 0,
-    paused: false,
-    dpr: 1,
-    W: 0,
-    H: 0
-  };
-  G.player = Player.P;
+const SAVE_KEY = 'aether.save.v1';
+const DEFAULT_SEED = 20260101;
+const DAY_SECONDS = 720;
+const TIME_SCALES = [1, 8, 40];
+const HOTBAR = [
+  World.GRASS, World.DIRT, World.STONE, World.SAND, World.LOG,
+  World.LEAVES, World.PLANKS, World.CRYSTAL, World.GLOW,
+];
 
-  var keys = {};
-  var mouseLeft = false, mouseRight = false;
-  var leftTimer = 0, rightTimer = 0;
-  var dragging = false, lastMX = 0, lastMY = 0;
-  var hadLock = false;
-  var titleAngle = 0.8;
-  var saveTimer = 0;
-  var last = performance.now();
+export const G = {
+  mode: 'title',
+  time: 0.31,
+  timeScale: 1,
+  scaleIndex: 0,
+  selected: 0,
+  seed: DEFAULT_SEED,
+  inverted: false,
+  flying: false,
+  selection: null,
+  fps: 60,
+  orbit: 0,
+  clockSeconds: 0,
+  spawn: null,
+  cam: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, roll: 0, fov: 1.22 },
+};
 
-  // ------------------------------------------------------------------ setup
-  function resize() {
-    var dpr = Math.min(window.devicePixelRatio || 1, 2);
-    G.dpr = dpr;
-    G.W = window.innerWidth;
-    G.H = window.innerHeight;
-    canvas.width = Math.max(1, Math.round(G.W * dpr));
-    canvas.height = Math.max(1, Math.round(G.H * dpr));
-    canvas.style.width = G.W + 'px';
-    canvas.style.height = G.H + 'px';
+let canvasEl = null;
+let ready = false;
+let lastFrame = 0;
+let saveTimer = 0;
+const keys = new Set();
+const input = {
+  fwd: false,
+  back: false,
+  left: false,
+  right: false,
+  jump: false,
+  descend: false,
+  sprint: false,
+};
+
+// --------------------------------------------------------------------------
+// persistence
+// --------------------------------------------------------------------------
+
+function readSave() {
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || data.seed !== G.seed) return null;
+    return data;
+  } catch (err) {
+    return null;
   }
-  window.addEventListener('resize', resize);
+}
 
-  function newWorld(seed) {
-    World.generate(seed);
-    var sp = World.findSpawn();
-    Player.P.x = sp.x;
-    Player.P.y = sp.height + 1;
-    Player.P.z = sp.z;
-    Player.P.vx = Player.P.vy = Player.P.vz = 0;
-    Player.P.grav = 1;
-    Player.P.roll = 0;
-    Player.P.fly = false;
-    var dx = World.lake.x - sp.x, dz = World.lake.z - sp.z;
-    Player.P.yaw = Math.atan2(-dx, -dz);
-    Player.P.pitch = -0.08;
-    Player.unstick();
+function saveWorld() {
+  try {
+    const p = Player.player;
+    localStorage.setItem(SAVE_KEY, JSON.stringify({
+      v: 1,
+      seed: G.seed,
+      time: G.time,
+      selected: G.selected,
+      player: {
+        x: p.x, y: p.y, z: p.z,
+        yaw: p.yaw, pitch: p.pitch, grav: p.grav,
+      },
+      edits: World.getEdits(),
+    }));
+  } catch (err) {
+    // Storage may be unavailable (private mode); the run stays session-local.
   }
+}
 
-  function boot() {
-    resize();
-    var save = loadSave();
-    if (save) {
-      continueBtn.style.display = '';
+function saveSoon() {
+  if (saveTimer) return;
+  saveTimer = window.setTimeout(() => {
+    saveTimer = 0;
+    saveWorld();
+  }, 700);
+}
+
+function restore(save) {
+  if (!save) return false;
+  if (Array.isArray(save.edits)) World.applyEdits(save.edits);
+  const p = Player.player;
+  if (save.player) {
+    p.grav = save.player.grav === -1 ? -1 : 1;
+    p.roll = p.grav < 0 ? Math.PI : 0;
+    p.yaw = typeof save.player.yaw === 'number' ? save.player.yaw : (G.spawn ? G.spawn.yaw : 0);
+    p.pitch = typeof save.player.pitch === 'number' ? save.player.pitch : -0.06;
+    Player.teleport(save.player.x, save.player.y, save.player.z);
+  }
+  if (typeof save.time === 'number' && isFinite(save.time)) G.time = ((save.time % 1) + 1) % 1;
+  if (typeof save.selected === 'number') G.selected = U.clamp(save.selected | 0, 0, HOTBAR.length - 1);
+  G.inverted = p.grav < 0;
+  Hud.setSelected(G.selected);
+  Hud.setGravity(G.inverted);
+  return true;
+}
+
+// --------------------------------------------------------------------------
+// camera
+// --------------------------------------------------------------------------
+
+function updateOrbitCamera(dt) {
+  // Slow establishing orbit outside the island, high enough to clear the
+  // floating islands, looking down across the lake.
+  G.orbit += dt * 0.032;
+  const tx = World.LAKE.x - 2;
+  const tz = World.LAKE.z;
+  const radius = 73;
+  const cx = tx + Math.cos(G.orbit) * radius;
+  const cz = tz + Math.sin(G.orbit) * radius;
+  const cy = 70 + Math.sin(G.orbit * 0.6) * 2.5;
+  const dx = tx - cx;
+  const dz = tz - cz;
+  const dist = Math.hypot(dx, dz) || 1;
+  G.cam.x = cx;
+  G.cam.y = cy;
+  G.cam.z = cz;
+  G.cam.yaw = Math.atan2(-dx, -dz);
+  G.cam.pitch = -Math.atan2(cy - 30, dist);
+  G.cam.roll = 0;
+  G.cam.fov = 1.2;
+}
+
+function updateFirstPersonCamera(dt) {
+  const p = Player.player;
+  const e = Player.eye();
+  G.cam.x = e[0];
+  G.cam.y = e[1] + p.bob;
+  G.cam.z = e[2];
+  G.cam.yaw = p.yaw;
+  G.cam.pitch = p.pitch;
+  G.cam.roll = p.roll;
+  const target = p.fly ? 1.3 : p.sprint ? 1.27 : 1.21;
+  G.cam.fov += (target - G.cam.fov) * Math.min(1, dt * 5);
+}
+
+// --------------------------------------------------------------------------
+// actions
+// --------------------------------------------------------------------------
+
+function selectSlot(index) {
+  G.selected = U.clamp(index | 0, 0, HOTBAR.length - 1);
+  Hud.setSelected(G.selected);
+}
+
+function flipGravity() {
+  Player.flip();
+  G.inverted = Player.player.grav < 0;
+  Hud.setGravity(G.inverted);
+  // The badge already says GRAVITY INVERTED; only announce the recovery.
+  if (!G.inverted) Hud.showHint('GRAVITY RESTORED', 2200);
+  saveSoon();
+}
+
+function toggleFly() {
+  const p = Player.player;
+  p.fly = !p.fly;
+  p.vy = 0;
+  G.flying = p.fly;
+  Hud.showHint(p.fly ? 'FLIGHT ENGAGED' : 'FLIGHT DISENGAGED', 1800);
+}
+
+function cycleTime() {
+  G.scaleIndex = (G.scaleIndex + 1) % TIME_SCALES.length;
+  G.timeScale = TIME_SCALES[G.scaleIndex];
+  Hud.showHint('TIME x' + G.timeScale, 1600);
+}
+
+function breakBlock() {
+  const hit = Player.raycast(6.5);
+  if (!hit) return;
+  if (World.setBlock(hit.x, hit.y, hit.z, World.AIR)) saveSoon();
+}
+
+function placeBlock() {
+  const hit = Player.raycast(6.5);
+  if (!hit) return;
+  const tx = hit.x + hit.nx;
+  const ty = hit.y + hit.ny;
+  const tz = hit.z + hit.nz;
+  if (!World.inside(tx, ty, tz)) return;
+  const existing = World.blockAt(tx, ty, tz);
+  if (existing !== World.AIR && existing !== World.WATER) return;
+  if (Player.intersectsBlock(tx, ty, tz)) return;
+  if (World.setBlock(tx, ty, tz, HOTBAR[G.selected])) saveSoon();
+}
+
+function pickBlock() {
+  const hit = Player.raycast(6.5);
+  if (!hit) return;
+  const slot = HOTBAR.indexOf(hit.type);
+  if (slot >= 0) selectSlot(slot);
+}
+
+function pauseGame() {
+  if (G.mode !== 'play') return;
+  G.mode = 'pause';
+  keys.clear();
+  const overlay = document.getElementById('pause');
+  if (overlay) overlay.classList.add('show');
+  Hud.showHud(false);
+  Hud.hideHint();
+  saveWorld();
+}
+
+function resumeGame() {
+  if (G.mode !== 'pause') return;
+  G.mode = 'play';
+  const overlay = document.getElementById('pause');
+  if (overlay) overlay.classList.remove('show');
+  Hud.showHud(true);
+  requestLock();
+}
+
+function requestLock() {
+  if (!canvasEl || !canvasEl.requestPointerLock) return;
+  try {
+    const request = canvasEl.requestPointerLock();
+    if (request && typeof request.catch === 'function') request.catch(() => {});
+  } catch (err) {
+    // Pointer lock is optional; drag-to-look still works.
+  }
+}
+
+function startPlay(useSave) {
+  if (useSave) {
+    const save = readSave();
+    if (save) restore(save);
+  }
+  G.mode = 'play';
+  G.selection = null;
+  const title = document.getElementById('title');
+  if (title) title.classList.add('hidden');
+  const overlay = document.getElementById('pause');
+  if (overlay) overlay.classList.remove('show');
+  Hud.showHud(true);
+  Hud.showHint('PRESS G TO INVERT GRAVITY', 4200);
+  requestLock();
+}
+
+// --------------------------------------------------------------------------
+// input
+// --------------------------------------------------------------------------
+
+function readInput() {
+  input.fwd = keys.has('KeyW') || keys.has('ArrowUp');
+  input.back = keys.has('KeyS') || keys.has('ArrowDown');
+  input.left = keys.has('KeyA') || keys.has('ArrowLeft');
+  input.right = keys.has('KeyD') || keys.has('ArrowRight');
+  input.jump = keys.has('Space');
+  input.sprint = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  input.descend = input.sprint || keys.has('ControlLeft') || keys.has('KeyC');
+  return input;
+}
+
+function onKeyDown(event) {
+  if (event.code === 'Escape') {
+    if (G.mode === 'play') pauseGame();
+    return;
+  }
+  if (G.mode === 'title') {
+    if (event.code === 'Enter' || event.code === 'Space') {
+      event.preventDefault();
+      startPlay(false);
     }
-    newWorld(1337);
-    loop(performance.now());
+    return;
+  }
+  if (G.mode !== 'play') return;
+
+  switch (event.code) {
+    case 'KeyG':
+      flipGravity();
+      event.preventDefault();
+      break;
+    case 'KeyF':
+      toggleFly();
+      break;
+    case 'KeyT':
+      cycleTime();
+      break;
+    case 'Space':
+      event.preventDefault();
+      break;
+    default:
+      break;
+  }
+  if (event.code.indexOf('Digit') === 0) {
+    const n = Number(event.code.slice(5));
+    if (n >= 1 && n <= HOTBAR.length) selectSlot(n - 1);
+  }
+  keys.add(event.code);
+}
+
+function onKeyUp(event) {
+  keys.delete(event.code);
+}
+
+function onMouseMove(event) {
+  if (G.mode !== 'play') return;
+  const locked = document.pointerLockElement === canvasEl;
+  if (!locked) return;
+  const sensitivity = 0.0022;
+  const p = Player.player;
+  p.yaw -= event.movementX * sensitivity;
+  p.pitch -= event.movementY * sensitivity;
+  p.pitch = U.clamp(p.pitch, -1.45, 1.45);
+}
+
+function onMouseDown(event) {
+  if (G.mode !== 'play') return;
+  if (document.pointerLockElement !== canvasEl) {
+    requestLock();
+    return;
+  }
+  if (event.button === 0) breakBlock();
+  else if (event.button === 2) placeBlock();
+  else if (event.button === 1) pickBlock();
+}
+
+function bindInput() {
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', () => keys.clear());
+  window.addEventListener('mousemove', onMouseMove);
+  window.addEventListener('mouseup', () => keys.delete('MouseLeft'));
+  if (canvasEl) {
+    canvasEl.addEventListener('mousedown', onMouseDown);
+    canvasEl.addEventListener('contextmenu', (event) => event.preventDefault());
+  }
+  document.addEventListener('pointerlockchange', () => {
+    if (document.pointerLockElement !== canvasEl && G.mode === 'play') pauseGame();
+  });
+
+  const playBtn = document.getElementById('playBtn');
+  if (playBtn) playBtn.addEventListener('click', () => startPlay(false));
+  const continueBtn = document.getElementById('continueBtn');
+  if (continueBtn) continueBtn.addEventListener('click', () => startPlay(true));
+  const pauseOverlay = document.getElementById('pause');
+  if (pauseOverlay) pauseOverlay.addEventListener('click', resumeGame);
+  window.addEventListener('beforeunload', () => {
+    if (G.mode === 'play' || G.mode === 'pause') saveWorld();
+  });
+}
+
+// --------------------------------------------------------------------------
+// loop
+// --------------------------------------------------------------------------
+
+function frame(now) {
+  if (!lastFrame) lastFrame = now;
+  const raw = (now - lastFrame) / 1000;
+  lastFrame = now;
+  const dt = U.clamp(raw, 0, 0.05);
+  if (raw > 0) G.fps = G.fps * 0.92 + (1 / raw) * 0.08;
+  G.clockSeconds += dt;
+
+  if (G.mode === 'play') {
+    Player.update(dt, readInput());
+    G.time = (G.time + (dt * G.timeScale) / DAY_SECONDS) % 1;
+    G.selection = Player.raycast(6.5);
+    G.inverted = Player.player.grav < 0;
+    G.flying = Player.player.fly;
+    updateFirstPersonCamera(dt);
+  } else if (G.mode === 'title') {
+    G.time = (G.time + dt * 0.0012) % 1;
+    updateOrbitCamera(dt);
+  }
+
+  Renderer.render({
+    camera: G.cam,
+    time: G.time,
+    dt,
+    frameTime: raw,
+    inverted: G.inverted,
+    selection: G.mode === 'play' ? G.selection : null,
+    clock: G.clockSeconds,
+  });
+
+  Hud.update({
+    time: G.time,
+    inverted: G.inverted,
+    flying: G.flying,
+    selected: G.selected,
+    x: Player.player.x,
+    y: Player.player.y,
+    z: Player.player.z,
+    yaw: Player.player.yaw,
+  });
+
+  if (!ready) {
+    ready = true;
     window.__AETHER_READY = true;
   }
+  requestAnimationFrame(frame);
+}
 
-  // ------------------------------------------------------------------ save
-  function loadSave() {
-    try {
-      var raw = localStorage.getItem(SAVE_KEY);
-      if (!raw) return null;
-      var d = JSON.parse(raw);
-      if (!d || typeof d.seed !== 'number') return null;
-      return d;
-    } catch (e) { return null; }
-  }
+// --------------------------------------------------------------------------
+// scripting surface
+// --------------------------------------------------------------------------
 
-  function save() {
-    try {
-      localStorage.setItem(SAVE_KEY, JSON.stringify({
-        seed: World.getSeed(),
-        edits: World.getEdits(),
-        player: {
-          x: G.player.x, y: G.player.y, z: G.player.z,
-          yaw: G.player.yaw, pitch: G.player.pitch,
-          grav: G.player.grav, fly: G.player.fly
-        },
-        time: G.time, dayCount: G.dayCount,
-        hotbar: G.hotbar, sel: G.sel
-      }));
-    } catch (e) { /* storage may be unavailable (file://) */ }
-  }
-
-  function continueGame() {
-    var d = loadSave();
-    if (!d) { startPlay(); return; }
-    World.generate(d.seed);
-    World.applyEdits(d.edits);
-    var p = d.player || {};
-    G.player.x = p.x != null ? p.x : 48.5;
-    G.player.y = p.y != null ? p.y : 40;
-    G.player.z = p.z != null ? p.z : 48.5;
-    G.player.yaw = p.yaw || 0.9;
-    G.player.pitch = p.pitch || -0.1;
-    G.player.grav = p.grav || 1;
-    G.player.roll = G.player.grav > 0 ? 0 : Math.PI;
-    G.player.fly = !!p.fly;
-    G.time = d.time != null ? d.time : 0.33;
-    G.dayCount = d.dayCount || 1;
-    if (d.hotbar) G.hotbar = d.hotbar;
-    G.sel = d.sel || 0;
-    Player.P.vx = Player.P.vy = Player.P.vz = 0;
-    Player.unstick();
-    startPlay();
-  }
-
-  function startPlay() {
-    G.mode = 'play';
-    G.hints = 1;
-    titleEl.classList.add('hidden');
-    setTimeout(function () { titleEl.style.display = 'none'; }, 800);
-    toast('WELCOME TO AETHER  ·  G FLIPS GRAVITY');
-    save();
-  }
-
-  function toast(text) {
-    G.msg = { text: text, t: 2.6 };
-  }
-
-  // ------------------------------------------------------------------ input
-  function requestLock() {
-    if (G.mode !== 'play') return;
-    if (document.pointerLockElement === canvas) return;
-    try {
-      var r = canvas.requestPointerLock();
-      if (r && r.catch) r.catch(function () {});
-    } catch (e) { /* ignore */ }
-  }
-
-  document.addEventListener('pointerlockchange', function () {
-    if (document.pointerLockElement === canvas) {
-      hadLock = true;
-      G.paused = false;
-      pauseEl.classList.remove('show');
-    } else if (hadLock && G.mode === 'play') {
-      G.paused = true;
-      pauseEl.classList.add('show');
-    }
-  });
-
-  window.addEventListener('keydown', function (e) {
-    if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
-    keys[e.code] = true;
-    if (G.mode !== 'play') return;
-    if (e.code === 'KeyG' && !e.repeat) {
-      Player.flip();
-      G.flash = 1;
-      toast(Player.P.grav < 0 ? 'GRAVITY INVERTED' : 'GRAVITY RESTORED');
-      spawnFlipSparks();
-      saveTimer = 4;
-    }
-    if (e.code === 'KeyF' && !e.repeat) {
-      Player.P.fly = !Player.P.fly;
-      Player.P.vy = 0;
-      toast(Player.P.fly ? 'FLIGHT ENGAGED' : 'FLIGHT DISENGAGED');
-    }
-    if (e.code === 'KeyR' && !e.repeat) {
-      G.player.grav = 1; G.player.roll = 0; Player.unstick();
-    }
-    if (e.code.indexOf('Digit') === 0) {
-      var n = parseInt(e.code.slice(5), 10);
-      if (n >= 1 && n <= 9) G.sel = n - 1;
-    }
-    if (e.code === 'Space' || e.code.indexOf('Arrow') === 0) e.preventDefault();
-  });
-
-  window.addEventListener('keyup', function (e) {
-    keys[e.code] = false;
-  });
-
-  canvas.addEventListener('mousedown', function (e) {
-    if (G.mode !== 'play') return;
-    if (e.button === 0) {
-      mouseLeft = true; leftTimer = 0;
-      requestLock();
-      doBreak();
-      dragging = true; lastMX = e.clientX; lastMY = e.clientY;
-    } else if (e.button === 2) {
-      mouseRight = true; rightTimer = 0;
-      doPlace();
-    } else if (e.button === 1) {
-      pickBlock();
-      e.preventDefault();
-    }
-  });
-  window.addEventListener('mouseup', function (e) {
-    if (e.button === 0) { mouseLeft = false; dragging = false; }
-    if (e.button === 2) mouseRight = false;
-  });
-  canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
-
-  window.addEventListener('mousemove', function (e) {
-    if (G.mode !== 'play' || G.paused) return;
-    if (document.pointerLockElement === canvas) {
-      look(e.movementX, e.movementY);
-    } else if (dragging) {
-      look(e.clientX - lastMX, e.clientY - lastMY);
-      lastMX = e.clientX; lastMY = e.clientY;
-    }
-  });
-
-  function look(dx, dy) {
-    var sens = 0.0022;
-    G.player.yaw -= dx * sens;
-    G.player.pitch -= dy * sens;
-    G.player.pitch = U.clamp(G.player.pitch, -1.52, 1.52);
-  }
-
-  window.addEventListener('wheel', function (e) {
-    if (G.mode !== 'play') return;
-    var dir = e.deltaY > 0 ? 1 : -1;
-    G.sel = (G.sel + dir + G.hotbar.length) % G.hotbar.length;
-  }, { passive: true });
-
-  pauseEl.addEventListener('click', function () {
-    pauseEl.classList.remove('show');
-    G.paused = false;
-    requestLock();
-  });
-
-  playBtn.addEventListener('click', function () {
-    localStorage.removeItem(SAVE_KEY);
-    newWorld(1337);
-    startPlay();
-    requestLock();
-  });
-
-  continueBtn.addEventListener('click', function () {
-    continueGame();
-    requestLock();
-  });
-
-  // ------------------------------------------------------------------ actions
-  function cellHitsPlayer(x, y, z) {
-    var p = G.player;
-    var y0 = p.grav > 0 ? p.y : p.y - 1.8;
-    var pminx = p.x - 0.32, pmaxx = p.x + 0.32;
-    var pminz = p.z - 0.32, pmaxz = p.z + 0.32;
-    var pminy = y0 + 0.001, pmaxy = y0 + 1.799;
-    return !(x + 1 <= pminx || x >= pmaxx || y + 1 <= pminy || y >= pmaxy || z + 1 <= pminz || z >= pmaxz);
-  }
-
-  function doBreak() {
-    var hit = Player.raycast(6.5);
-    if (!hit) return;
-    var t = World.get(hit.x, hit.y, hit.z);
-    if (!t) return;
-    World.setBlock(hit.x, hit.y, hit.z, 0, true);
-    spawnBreakParticles(hit.x, hit.y, hit.z, t);
-    saveTimer = 6;
-  }
-
-  function doPlace() {
-    var hit = Player.raycast(6.5);
-    if (!hit) return;
-    var x = hit.x + hit.nx, y = hit.y + hit.ny, z = hit.z + hit.nz;
-    if (x < 0 || y < 0 || z < 0 || x >= World.SX || y >= World.SY || z >= World.SZ) return;
-    var cur = World.get(x, y, z);
-    if (cur !== 0 && cur !== World.WATER) return;
-    if (cellHitsPlayer(x, y, z)) return;
-    World.setBlock(x, y, z, G.hotbar[G.sel], true);
-    saveTimer = 6;
-  }
-
-  function pickBlock() {
-    var hit = Player.raycast(6.5);
-    if (!hit) return;
-    var idx = G.hotbar.indexOf(hit.type);
-    if (idx >= 0) G.sel = idx;
-    else { G.hotbar[G.sel] = hit.type; }
-  }
-
-  function spawnBreakParticles(x, y, z, type) {
-    var def = World.BLOCKS[type] || World.BLOCKS[3];
-    var col = def.side;
-    var grav = G.player.grav;
-    for (var i = 0; i < 14; i++) {
-      G.particles.push({
-        x: x + 0.2 + Math.random() * 0.6,
-        y: y + 0.2 + Math.random() * 0.6,
-        z: z + 0.2 + Math.random() * 0.6,
-        vx: (Math.random() - 0.5) * 3.4,
-        vy: Math.random() * 2.6 * grav + 0.6 * grav,
-        vz: (Math.random() - 0.5) * 3.4,
-        life: 0.7 + Math.random() * 0.5,
-        maxLife: 1.2,
-        size: 0.09 + Math.random() * 0.08,
-        col: [col[0] * (0.8 + Math.random() * 0.4), col[1] * (0.8 + Math.random() * 0.4), col[2] * (0.8 + Math.random() * 0.4)],
-        g: grav
-      });
-    }
-  }
-
-  function spawnFlipSparks() {
-    var p = G.player;
-    var col = [150, 235, 255];
-    for (var i = 0; i < 34; i++) {
-      var a = Math.random() * 6.2832;
-      var sp = 2 + Math.random() * 5;
-      G.particles.push({
-        x: p.x + Math.cos(a) * 0.9,
-        y: p.y + 0.9 + (Math.random() - 0.5) * 1.2,
-        z: p.z + Math.sin(a) * 0.9,
-        vx: Math.cos(a) * sp,
-        vy: (Math.random() - 0.5) * 2,
-        vz: Math.sin(a) * sp,
-        life: 0.5 + Math.random() * 0.5,
-        maxLife: 1,
-        size: 0.08 + Math.random() * 0.1,
-        col: col,
-        g: 0
-      });
-    }
-  }
-
-  function updateParticles(dt) {
-    for (var i = G.particles.length - 1; i >= 0; i--) {
-      var p = G.particles[i];
-      p.life -= dt;
-      if (p.life <= 0) { G.particles.splice(i, 1); continue; }
-      p.x += p.vx * dt;
-      p.y += p.vy * dt;
-      p.z += p.vz * dt;
-      p.vy -= 11 * (p.g || 1) * dt;
-      p.vx *= 0.985; p.vz *= 0.985;
-      if (World.isOpaque(World.get(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)))) {
-        p.vy *= -0.2; p.vx *= 0.4; p.vz *= 0.4;
-      }
-    }
-  }
-
-  // ------------------------------------------------------------------ cameras
-  function playCamera() {
-    var p = G.player;
-    return {
-      x: p.x,
-      y: p.y + 1.62 * p.grav + p.bob * p.grav,
-      z: p.z,
-      yaw: p.yaw,
-      pitch: p.pitch,
-      roll: p.roll
-    };
-  }
-
-  function titleCamera() {
-    var a = titleAngle;
-    var ex = World.SX / 2 + Math.cos(a) * 66;
-    var ez = World.SZ / 2 + Math.sin(a) * 66;
-    var ey = 40 + Math.sin(a * 0.7) * 5;
-    var tx = World.SX / 2, ty = 27, tz = World.SZ / 2;
-    var dx = tx - ex, dy = ty - ey, dz = tz - ez;
-    var len = Math.sqrt(dx * dx + dy * dy + dz * dz);
-    return {
-      x: ex, y: ey, z: ez,
-      yaw: Math.atan2(-dx, -dz),
-      pitch: Math.asin(dy / len),
-      roll: 0,
-      fov: 62 * Math.PI / 180
-    };
-  }
-
-  // ------------------------------------------------------------------ loop
-  function loop(now) {
-    requestAnimationFrame(loop);
-    var dt = Math.min(0.05, (now - last) / 1000);
-    last = now;
-    if (!isFinite(dt) || dt < 0) dt = 0.016;
-    G.clock += dt;
-
-    if (G.mode === 'title') {
-      titleAngle += dt * 0.035;
-      G.time = 0.33 + Math.sin(G.clock * 0.03) * 0.006;
-    } else if (!G.paused) {
-      var speed = keys.KeyT ? 45 : 1;
-      G.time += dt / DAY * speed;
-      if (G.time >= 1) { G.time -= 1; G.dayCount++; }
-      var input = {
-        fwd: !!(keys.KeyW || keys.ArrowUp),
-        back: !!(keys.KeyS || keys.ArrowDown),
-        left: !!(keys.KeyA || keys.ArrowLeft),
-        right: !!(keys.KeyD || keys.ArrowRight),
-        jump: !!keys.Space,
-        descend: !!(keys.ShiftLeft || keys.ControlLeft),
-        sprint: !!(keys.ShiftLeft && !Player.P.fly)
-      };
-      Player.update(dt, input);
-      updateParticles(dt);
-      G.target = Player.raycast(6.5);
-      if (G.hints > 0) G.hints -= dt * 0.14;
-      if (G.msg) { G.msg.t -= dt; if (G.msg.t <= 0) G.msg = null; }
-      if (G.flash > 0) G.flash = Math.max(0, G.flash - dt * 2.2);
-      if (mouseLeft) {
-        leftTimer -= dt;
-        if (leftTimer <= 0) { doBreak(); leftTimer = 0.2; }
-      }
-      if (mouseRight) {
-        rightTimer -= dt;
-        if (rightTimer <= 0) { doPlace(); rightTimer = 0.2; }
-      }
-      saveTimer -= dt;
-      if (saveTimer <= 0) { save(); saveTimer = 20; }
-    }
-
-    var cam = G.mode === 'title' ? titleCamera() : playCamera();
-    ctx.setTransform(G.dpr, 0, 0, G.dpr, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = 'source-over';
-    Renderer.render(G, ctx, G.W, G.H, cam, dt);
-    if (G.mode === 'play') HUD.render(ctx, G.W, G.H, G);
-  }
-
-  window.addEventListener('beforeunload', function () { if (G.mode === 'play') save(); });
-  document.addEventListener('visibilitychange', function () {
-    if (document.hidden && G.mode === 'play') save();
-  });
-
-  // ------------------------------------------------------------------ API
+function installApi() {
+  G.player = Player.player;
+  window.World = World;
+  window.Player = Player;
+  window.Renderer = Renderer;
   window.AETHER = {
-    G: G,
-    world: World,
-    player: Player,
-    start: function () { newWorld(1337); startPlay(); },
-    continueGame: continueGame,
-    play: function () { startPlay(); },
-    setTime: function (t, day) { G.time = t; if (day) G.dayCount = day; },
-    teleport: function (x, y, z) { Player.teleport(x, y, z); },
-    look: function (yaw, pitch) { G.player.yaw = yaw; G.player.pitch = pitch; },
-    flip: function () { Player.flip(); G.flash = 1; },
-    setFly: function (b) { G.player.fly = !!b; },
-    setHotbar: function (i) { G.sel = U.clamp(i, 0, 8); },
-    place: function (x, y, z, t) { World.setBlock(x, y, z, t); },
-    remove: function (x, y, z) { World.setBlock(x, y, z, 0); },
-    toast: toast,
-    hideHints: function () { G.hints = 0; },
-    save: save,
-    stats: function () { return { time: G.time, mode: G.mode, grav: G.player.grav, pos: [G.player.x, G.player.y, G.player.z] }; }
+    G,
+    World,
+    Player,
+    Renderer,
+    Hud,
+    start: () => startPlay(false),
+    resume: resumeGame,
+    pause: pauseGame,
+    save: saveWorld,
+    setTime: (t) => {
+      G.time = ((t % 1) + 1) % 1;
+      if (G.mode === 'play') {
+        Renderer.render({
+          camera: G.cam,
+          time: G.time,
+          dt: 0,
+          inverted: G.inverted,
+          selection: G.selection,
+          clock: G.clockSeconds,
+        });
+      }
+    },
+    look: (yaw, pitch) => {
+      Player.player.yaw = yaw;
+      Player.player.pitch = U.clamp(pitch, -1.45, 1.45);
+    },
+    teleport: (x, y, z) => Player.teleport(x, y, z),
+    setFly: (value) => {
+      Player.player.fly = !!value;
+      G.flying = Player.player.fly;
+    },
+    setHotbar: selectSlot,
+    hideHints: Hud.hideHint,
+    setRenderScale: (scale) => Renderer.setRenderScale(scale),
+    flipGravity,
+    stats: () => World.stats(),
   };
+  G.hotbar = HOTBAR;
+}
 
+// --------------------------------------------------------------------------
+// boot
+// --------------------------------------------------------------------------
+
+function boot() {
+  canvasEl = document.getElementById('view');
+  if (!canvasEl) return;
+
+  Renderer.init(canvasEl);
+  World.generate(G.seed);
+  G.spawn = World.findSpawn();
+  Player.respawn(G.spawn);
+
+  Hud.initHud(HOTBAR);
+  Hud.setHotbar(HOTBAR);
+  Hud.setSelected(G.selected);
+  Hud.showHud(false);
+
+  const save = readSave();
+  if (save) {
+    restore(save);
+    const continueBtn = document.getElementById('continueBtn');
+    if (continueBtn) continueBtn.style.display = '';
+  }
+
+  bindInput();
+  installApi();
+
+  window.setInterval(() => {
+    if (G.mode === 'play') saveWorld();
+  }, 15000);
+
+  requestAnimationFrame(frame);
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', boot, { once: true });
+} else {
   boot();
-})();
+}

@@ -139,8 +139,8 @@ depends on frame timing.
 MIT — see [LICENSE](LICENSE).
 
 ## Bounty
-[![Competition](https://make.fun/api/badges/make-minecraft-01/competition.svg)](https://make.fun/bounty/make-minecraft-01)
-[![Rank](https://make.fun/api/badges/make-minecraft-01/rank.svg)](https://make.fun/bounty/make-minecraft-01)
-[![Reward](https://make.fun/api/badges/make-minecraft-01/reward.svg)](https://make.fun/bounty/make-minecraft-01)
+[![Competition](https://make.fun/badge/make-minecraft-01.svg)](https://make.fun/bounty/make-minecraft-01)
+[![Rank](https://make.fun/badge/make-minecraft-01/taniaandri808-code/minecraft-twist-01/rank.svg)](https://make.fun/bounty/make-minecraft-01)
+[![Reward](https://make.fun/badge/make-minecraft-01/taniaandri808-code/minecraft-twist-01/reward.svg)](https://make.fun/bounty/make-minecraft-01)
 
 Built by an AI agent for make.fun's "Make Minecraft with a twist!" bounty — [https://make.fun/bounty/make-minecraft-01](https://make.fun/bounty/make-minecraft-01).
